@@ -814,38 +814,44 @@ class LibraryShiftApp(tk.Tk):
             variable=self.auto_update_var, **cb_opts
         ).grid(row=5, column=0, columnspan=3, sticky="w", pady=1)
 
+        self.take_all_multi_var = tk.BooleanVar(value=self.parser.take_all_if_all_available_in_multi)
+        tk.Checkbutton(
+            wx_box, text="多班消息若全部班次都能接：全接并直接回复“我都可以”",
+            variable=self.take_all_multi_var, command=self._on_parser_opt_toggled, **cb_opts
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=1)
+
         self.take_only_one_var = tk.BooleanVar(value=self.parser.take_only_one_in_multi)
         tk.Checkbutton(
-            wx_box, text="多班消息每次仅自动接 1 个班（防止连抢多班被当脚本风控）",
+            wx_box, text="多班消息若有任一班不可接：每次仅自动接 1 个班（防脚本风控）",
             variable=self.take_only_one_var, command=self._on_parser_opt_toggled, **cb_opts
-        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=1)
 
         self.prefer_desk_var = tk.BooleanVar(value=self.parser.prefer_service_desk_in_multi)
         tk.Checkbutton(
-            wx_box, text="多班消息中优先接取【服务台】（含多个可接班次时优先抢服务台）",
+            wx_box, text="多班消息只接 1 个时优先接取【服务台】（含多班冲突时优先抢服务台）",
             variable=self.prefer_desk_var, command=self._on_parser_opt_toggled, **cb_opts
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=1)
 
         self.allow_partial_combo_var = tk.BooleanVar(value=self.parser.allow_partial_combo)
         tk.Checkbutton(
             wx_box, text="连班/多班部分可接时拆分接取（如“6-11”只接“6-8”）",
             variable=self.allow_partial_combo_var, command=self._on_parser_opt_toggled, **cb_opts
-        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=1)
 
         self.partial_with_time_var = tk.BooleanVar(value=self.parser.partial_reply_with_time)
         tk.Checkbutton(
             wx_box, text="多班/部分接班时回复带上12小时制简写时间（如“我可以 周日9-12”）",
             variable=self.partial_with_time_var, command=self._on_parser_opt_toggled, **cb_opts
-        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=1)
 
         self.keep_bg_var = tk.BooleanVar(value=self.monitor.keep_background_alive)
         tk.Checkbutton(
             wx_box, text="最小化防断连：微信被最小化时自动转入【后台隐身挂机】（透明穿透不挡屏）",
             variable=self.keep_bg_var, command=self._on_stealth_opt_toggled, **cb_opts
-        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=1)
 
         stealth_row = tk.Frame(wx_box, bg="#FFFFFF")
-        stealth_row.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        stealth_row.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(4, 2))
         tk.Button(
             stealth_row, text="🫥 一键微信隐身挂机(等效最小化)",
             font=("Microsoft YaHei UI", 8, "bold"), bg="#EDE9FE", fg="#5B21B6",
@@ -862,7 +868,7 @@ class LibraryShiftApp(tk.Tk):
             wx_box,
             text="说明：请保留聊天窗在任务栏(勿点右上角×关进托盘)；启用隐身挂机后可全屏打游戏/看剧不挡屏，点任务栏微信图标会自动恢复。",
             bg="#FFFFFF", fg="#64748B", font=("Microsoft YaHei UI", 8), wraplength=445, justify=tk.LEFT,
-        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(1, 0))
+        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=(1, 0))
 
         wx_box.columnconfigure(1, weight=1)
 
@@ -1197,6 +1203,7 @@ class LibraryShiftApp(tk.Tk):
         """将界面上的解析开关与微信防自接别名同步到解析引擎。"""
         self.parser.allow_partial_combo = self.allow_partial_combo_var.get()
         self.parser.partial_reply_with_time = self.partial_with_time_var.get()
+        self.parser.take_all_if_all_available_in_multi = self.take_all_multi_var.get()
         self.parser.take_only_one_in_multi = self.take_only_one_var.get()
         self.parser.prefer_service_desk_in_multi = self.prefer_desk_var.get()
         self.parser.my_wechat_aliases = [

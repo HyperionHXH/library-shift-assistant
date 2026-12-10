@@ -29,6 +29,7 @@ from schedule_manager import (
     ShiftSlot,
     WEEKDAYS,
     WEEKDAY_MAP,
+    times_overlap,
 )
 
 CN_NUM_MAP = {
@@ -161,8 +162,9 @@ class ShiftMessageParser:
         self.default_today_if_no_day: bool = True
         self.allow_partial_combo: bool = True      # 单条连班（如 6-11）只满足部分时段时，允许仅接满足的那一节
         self.partial_reply_with_time: bool = True  # 多班只接部分时，在回复中带上具体时间段以免歧义
-        self.take_only_one_in_multi: bool = True   # 一条消息含多个可接班次时，仅接第1个，防止连抢被当脚本风控
-        self.prefer_service_desk_in_multi: bool = False  # 一条消息含多个可接班次时，优先接取“服务台”班次
+        self.take_all_if_all_available_in_multi: bool = True  # 多班消息若全部班次都可接且不冲突，全接并回复“我都可以”
+        self.take_only_one_in_multi: bool = True   # 多班消息存在不可接班次（或部分可接）时，仅接1个，防止连抢被当脚本风控
+        self.prefer_service_desk_in_multi: bool = False  # 多班只接1个时（或排序时），优先接取“服务台”班次
         self.my_wechat_aliases: List[str] = []     # 用户额外的微信昵称/群昵称（用于防接自己发的消息）
 
         # 可选：大模型 API 语义兜底（仅当本地万能规则引擎无法识别极复杂口语时才调用，默认留空不启用）
@@ -192,6 +194,8 @@ class ShiftMessageParser:
                 self.allow_partial_combo = bool(data["allow_partial_combo"])
             if "partial_reply_with_time" in data:
                 self.partial_reply_with_time = bool(data["partial_reply_with_time"])
+            if "take_all_if_all_available_in_multi" in data:
+                self.take_all_if_all_available_in_multi = bool(data["take_all_if_all_available_in_multi"])
             if "take_only_one_in_multi" in data:
                 self.take_only_one_in_multi = bool(data["take_only_one_in_multi"])
             if "prefer_service_desk_in_multi" in data:
@@ -213,6 +217,7 @@ class ShiftMessageParser:
             "default_today_if_no_day": self.default_today_if_no_day,
             "allow_partial_combo": self.allow_partial_combo,
             "partial_reply_with_time": self.partial_reply_with_time,
+            "take_all_if_all_available_in_multi": self.take_all_if_all_available_in_multi,
             "take_only_one_in_multi": self.take_only_one_in_multi,
             "prefer_service_desk_in_multi": self.prefer_service_desk_in_multi,
             "my_wechat_aliases": self.my_wechat_aliases,
@@ -406,25 +411,52 @@ class ShiftMessageParser:
         res.is_shift_request = True
         res.items = self._deduplicate_evaluations(extracted_candidates)
 
-        # 多班优先接取【服务台】 & 防脚本风控（多班仅接1个班）
+        # 多班优先接取【服务台】、全可接全选(“我都可以”) 与 部分可接仅接1个防风控
         ok_items = [it for it in res.items if it.should_take]
         if self.prefer_service_desk_in_multi and len(ok_items) > 1:
             ordered_ok = sorted(ok_items, key=lambda it: 0 if it.post == "服务台" else 1)
         else:
             ordered_ok = ok_items
 
-        if self.take_only_one_in_multi and len(ordered_ok) > 1:
-            chosen_item = ordered_ok[0]
-            for extra_it in ordered_ok[1:]:
-                extra_it.should_take = False
-                if (
-                    self.prefer_service_desk_in_multi
-                    and chosen_item.post == "服务台"
-                    and extra_it.post != "服务台"
-                ):
-                    extra_it.reason = "已优先接取【服务台】班次（多班消息每次仅接1个班）"
-                else:
-                    extra_it.reason = "多班消息仅接1个班（防连抢被当脚本，其余自动跳过）"
+        has_internal_conflict = any(
+            self._items_time_conflict(ordered_ok[i], ordered_ok[j])
+            for i in range(len(ordered_ok))
+            for j in range(i + 1, len(ordered_ok))
+        )
+        all_multi_acceptable = (
+            len(res.items) > 1
+            and len(ok_items) == len(res.items)
+            and not has_internal_conflict
+        )
+
+        if len(ordered_ok) > 1:
+            if all_multi_acceptable and self.take_all_if_all_available_in_multi:
+                pass  # 全部班次皆可接且互不冲突：保留全部班次，稍后回复“我都可以”
+            elif self.take_only_one_in_multi:
+                chosen_item = ordered_ok[0]
+                for extra_it in ordered_ok[1:]:
+                    extra_it.should_take = False
+                    if (
+                        self.prefer_service_desk_in_multi
+                        and chosen_item.post == "服务台"
+                        and extra_it.post != "服务台"
+                    ):
+                        extra_it.reason = "已优先接取【服务台】班次（多班有不可接或仅接1个）"
+                    elif has_internal_conflict and self._items_time_conflict(chosen_item, extra_it):
+                        extra_it.reason = "与已选班次时段冲突（每次仅接1个班）"
+                    elif len(ok_items) < len(res.items):
+                        extra_it.reason = "多班消息存在不可接班次，仅接1个班（防连抢风控）"
+                    else:
+                        extra_it.reason = "多班消息仅接1个班（防连抢被当脚本，其余自动跳过）"
+            elif has_internal_conflict:
+                # 即便允许一次接多个，同消息内时间重叠的班次也绝不双抢
+                kept: List[ShiftItemEvaluation] = []
+                for it in ordered_ok:
+                    if any(self._items_time_conflict(k, it) for k in kept):
+                        it.should_take = False
+                        it.reason = "与本消息中已接班次时段冲突"
+                    else:
+                        kept.append(it)
 
         res.accepted_items = [it for it in ordered_ok if it.should_take]
         res.rejected_items = [it for it in res.items if not it.should_take]
@@ -620,6 +652,20 @@ class ShiftMessageParser:
             ev.reason = f"连班中存在不可接时段({first_bad[0].time_str}: {first_bad[2]})"
             out_list.append(ev)
 
+    @staticmethod
+    def _items_time_conflict(a: ShiftItemEvaluation, b: ShiftItemEvaluation) -> bool:
+        """判断同一条消息拆出的两个班次项在星期与时段上是否相互冲突。"""
+        if (a.weekday, a.is_next_week) != (b.weekday, b.is_next_week):
+            return False
+        if a.matched_slots and b.matched_slots:
+            return any(
+                sa.slot_id == sb.slot_id
+                or times_overlap(sa.start_min, sa.end_min, sb.start_min, sb.end_min)
+                for sa in a.matched_slots
+                for sb in b.matched_slots
+            )
+        return times_overlap(a.start_min, a.end_min, b.start_min, b.end_min)
+
     def _deduplicate_evaluations(self, items: List[ShiftItemEvaluation]) -> List[ShiftItemEvaluation]:
         """按 matched_slots 的 slot_id 集合去重"""
         out: List[ShiftItemEvaluation] = []
@@ -657,12 +703,23 @@ class ShiftMessageParser:
         """
         根据接班结果生成最自然、无歧义且防脚本风控的微信回复文本：
         - 单个求替班次全部接下：直接发 "我可以"
+        - 多个求替班次全部可接且未跳过任何项：直接发 "我都可以"
         - 原消息含多个班次或连班拆分，只接其中1个/部分：用口语12小时制附上具体星期与简写时间，
           例如 "我可以 周日9-12"、"我可以 周四2-330"、"我可以 6-8"
         """
         word = (base_reply_word or "我可以").strip()
         if len(res.items) == 1 and not res.rejected_items:
             return word
+        if (
+            len(res.items) > 1
+            and not res.rejected_items
+            and self.take_all_if_all_available_in_multi
+        ):
+            if word in ("我可以", "可以"):
+                return "我都可以"
+            if "可以" in word:
+                return word.replace("可以", "都可以", 1)
+            return f"{word}（都可以）"
 
         parts: List[str] = []
         all_same_day = len({(it.weekday, it.is_next_week) for it in res.items}) == 1
