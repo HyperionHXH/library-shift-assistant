@@ -820,26 +820,32 @@ class LibraryShiftApp(tk.Tk):
             variable=self.take_only_one_var, command=self._on_parser_opt_toggled, **cb_opts
         ).grid(row=6, column=0, columnspan=3, sticky="w", pady=1)
 
+        self.prefer_desk_var = tk.BooleanVar(value=self.parser.prefer_service_desk_in_multi)
+        tk.Checkbutton(
+            wx_box, text="多班消息中优先接取【服务台】（含多个可接班次时优先抢服务台）",
+            variable=self.prefer_desk_var, command=self._on_parser_opt_toggled, **cb_opts
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=1)
+
         self.allow_partial_combo_var = tk.BooleanVar(value=self.parser.allow_partial_combo)
         tk.Checkbutton(
             wx_box, text="连班/多班部分可接时拆分接取（如“6-11”只接“6-8”）",
             variable=self.allow_partial_combo_var, command=self._on_parser_opt_toggled, **cb_opts
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=1)
 
         self.partial_with_time_var = tk.BooleanVar(value=self.parser.partial_reply_with_time)
         tk.Checkbutton(
             wx_box, text="多班/部分接班时回复带上12小时制简写时间（如“我可以 周日9-12”）",
             variable=self.partial_with_time_var, command=self._on_parser_opt_toggled, **cb_opts
-        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=1)
 
         self.keep_bg_var = tk.BooleanVar(value=self.monitor.keep_background_alive)
         tk.Checkbutton(
             wx_box, text="最小化防断连：微信被最小化时自动转入【后台隐身挂机】（透明穿透不挡屏）",
             variable=self.keep_bg_var, command=self._on_stealth_opt_toggled, **cb_opts
-        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=1)
+        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=1)
 
         stealth_row = tk.Frame(wx_box, bg="#FFFFFF")
-        stealth_row.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        stealth_row.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(4, 2))
         tk.Button(
             stealth_row, text="🫥 一键微信隐身挂机(等效最小化)",
             font=("Microsoft YaHei UI", 8, "bold"), bg="#EDE9FE", fg="#5B21B6",
@@ -856,7 +862,7 @@ class LibraryShiftApp(tk.Tk):
             wx_box,
             text="说明：请保留聊天窗在任务栏(勿点右上角×关进托盘)；启用隐身挂机后可全屏打游戏/看剧不挡屏，点任务栏微信图标会自动恢复。",
             bg="#FFFFFF", fg="#64748B", font=("Microsoft YaHei UI", 8), wraplength=445, justify=tk.LEFT,
-        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=(1, 0))
+        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(1, 0))
 
         wx_box.columnconfigure(1, weight=1)
 
@@ -1187,6 +1193,16 @@ class LibraryShiftApp(tk.Tk):
             my_slots = self.schedule_mgr.get_person_current_slots(name)
             self._append_log(f"👤 已切换操作者为【{name}】，当前共有 {len(my_slots)} 个班次。", "INFO")
 
+    def _sync_parser_options(self) -> None:
+        """将界面上的解析开关与微信防自接别名同步到解析引擎。"""
+        self.parser.allow_partial_combo = self.allow_partial_combo_var.get()
+        self.parser.partial_reply_with_time = self.partial_with_time_var.get()
+        self.parser.take_only_one_in_multi = self.take_only_one_var.get()
+        self.parser.prefer_service_desk_in_multi = self.prefer_desk_var.get()
+        self.parser.my_wechat_aliases = [
+            x.strip() for x in self.wx_aliases_var.get().replace(",", "，").split("，") if x.strip()
+        ]
+
     def _save_config(self, show_popup: bool = True) -> None:
         self.schedule_mgr.operator_name = self.operator_var.get().strip()
         self.schedule_mgr.reply_text = self.reply_text_var.get().strip() or "我可以"
@@ -1195,12 +1211,7 @@ class LibraryShiftApp(tk.Tk):
         self.schedule_mgr.ignore_expired_shifts = False
         self.schedule_mgr.save_state()
 
-        self.parser.allow_partial_combo = self.allow_partial_combo_var.get()
-        self.parser.partial_reply_with_time = self.partial_with_time_var.get()
-        self.parser.take_only_one_in_multi = self.take_only_one_var.get()
-        self.parser.my_wechat_aliases = [
-            x.strip() for x in self.wx_aliases_var.get().replace(",", "，").split("，") if x.strip()
-        ]
+        self._sync_parser_options()
         self.parser.save_rules()
 
         self._refresh_all_views()
@@ -1208,9 +1219,7 @@ class LibraryShiftApp(tk.Tk):
             messagebox.showinfo("保存成功", "个人排班筛选条件（已有班次排除、不可接时段、允许岗位、微信昵称防自接、自动回复设置）已保存！")
 
     def _on_parser_opt_toggled(self) -> None:
-        self.parser.allow_partial_combo = self.allow_partial_combo_var.get()
-        self.parser.partial_reply_with_time = self.partial_with_time_var.get()
-        self.parser.take_only_one_in_multi = self.take_only_one_var.get()
+        self._sync_parser_options()
         self.parser.save_rules()
 
     def _on_save_config_clicked(self) -> None:
@@ -1749,12 +1758,7 @@ class LibraryShiftApp(tk.Tk):
             return
 
         self.schedule_mgr.ignore_expired_shifts = False
-        self.parser.allow_partial_combo = self.allow_partial_combo_var.get()
-        self.parser.partial_reply_with_time = self.partial_with_time_var.get()
-        self.parser.take_only_one_in_multi = self.take_only_one_var.get()
-        self.parser.my_wechat_aliases = [
-            x.strip() for x in self.wx_aliases_var.get().replace(",", "，").split("，") if x.strip()
-        ]
+        self._sync_parser_options()
 
         sender = self.sim_sender_var.get().strip()
         msg = self.sim_msg_text.get("1.0", tk.END).strip()
@@ -1868,12 +1872,7 @@ class LibraryShiftApp(tk.Tk):
     def _handle_incoming_wechat_message(self, sender: str, content: str, is_self: bool) -> None:
         """处理微信群/聊天窗新消息：防本人自接 -> 多班分段解析 -> 极速回复 -> 精准更新个人排班"""
         self.schedule_mgr.ignore_expired_shifts = False
-        self.parser.allow_partial_combo = self.allow_partial_combo_var.get()
-        self.parser.partial_reply_with_time = self.partial_with_time_var.get()
-        self.parser.take_only_one_in_multi = self.take_only_one_var.get()
-        self.parser.my_wechat_aliases = [
-            x.strip() for x in self.wx_aliases_var.get().replace(",", "，").split("，") if x.strip()
-        ]
+        self._sync_parser_options()
 
         reply_word = self.reply_text_var.get().strip() or "我可以"
         res = self.parser.parse_and_evaluate(

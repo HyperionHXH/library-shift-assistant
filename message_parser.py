@@ -162,6 +162,7 @@ class ShiftMessageParser:
         self.allow_partial_combo: bool = True      # 单条连班（如 6-11）只满足部分时段时，允许仅接满足的那一节
         self.partial_reply_with_time: bool = True  # 多班只接部分时，在回复中带上具体时间段以免歧义
         self.take_only_one_in_multi: bool = True   # 一条消息含多个可接班次时，仅接第1个，防止连抢被当脚本风控
+        self.prefer_service_desk_in_multi: bool = False  # 一条消息含多个可接班次时，优先接取“服务台”班次
         self.my_wechat_aliases: List[str] = []     # 用户额外的微信昵称/群昵称（用于防接自己发的消息）
 
         # 可选：大模型 API 语义兜底（仅当本地万能规则引擎无法识别极复杂口语时才调用，默认留空不启用）
@@ -193,6 +194,8 @@ class ShiftMessageParser:
                 self.partial_reply_with_time = bool(data["partial_reply_with_time"])
             if "take_only_one_in_multi" in data:
                 self.take_only_one_in_multi = bool(data["take_only_one_in_multi"])
+            if "prefer_service_desk_in_multi" in data:
+                self.prefer_service_desk_in_multi = bool(data["prefer_service_desk_in_multi"])
             if "my_wechat_aliases" in data:
                 self.my_wechat_aliases = list(data["my_wechat_aliases"])
             self.llm_api_url = str(data.get("llm_api_url", "") or "").strip()
@@ -211,6 +214,7 @@ class ShiftMessageParser:
             "allow_partial_combo": self.allow_partial_combo,
             "partial_reply_with_time": self.partial_reply_with_time,
             "take_only_one_in_multi": self.take_only_one_in_multi,
+            "prefer_service_desk_in_multi": self.prefer_service_desk_in_multi,
             "my_wechat_aliases": self.my_wechat_aliases,
             "llm_api_url": self.llm_api_url,
             "llm_api_key": self.llm_api_key,
@@ -337,8 +341,10 @@ class ShiftMessageParser:
                 target_days = [("", "", False)]
 
             use_post = seg_post or global_post
+            post_is_explicit = bool(seg_post)
             seg_names = self._extract_all_assistant_names(seg_clean, "")
-            req_candidates = list(dict.fromkeys(bracket_names + seg_names + global_names))
+            seg_specific_names = list(dict.fromkeys(bracket_names + seg_names))
+            req_candidates = list(dict.fromkeys(seg_specific_names + global_names))
 
             for use_wd, use_date, use_next_week in target_days:
                 for s_min, e_min, t_str in time_ranges:
@@ -360,7 +366,14 @@ class ShiftMessageParser:
                         extracted_candidates.append(ev)
                         continue
 
-                    self._evaluate_single_shift_item(ev, req_candidates, now, extracted_candidates)
+                    self._evaluate_single_shift_item(
+                        ev,
+                        req_candidates,
+                        now,
+                        extracted_candidates,
+                        post_is_explicit=post_is_explicit,
+                        seg_specific_names=seg_specific_names,
+                    )
 
         # 若有求替班关键词，但未提取到明确数字时间，尝试【排班表模糊时段反查】与【可选AI语义兜底】
         if not extracted_candidates and has_req_kw:
@@ -393,15 +406,27 @@ class ShiftMessageParser:
         res.is_shift_request = True
         res.items = self._deduplicate_evaluations(extracted_candidates)
 
-        # 多班消息防脚本风控：一条消息若拆出多个可接班次，默认只接第1个，其余自动跳过
-        if self.take_only_one_in_multi:
-            ok_items = [it for it in res.items if it.should_take]
-            if len(ok_items) > 1:
-                for extra_it in ok_items[1:]:
-                    extra_it.should_take = False
+        # 多班优先接取【服务台】 & 防脚本风控（多班仅接1个班）
+        ok_items = [it for it in res.items if it.should_take]
+        if self.prefer_service_desk_in_multi and len(ok_items) > 1:
+            ordered_ok = sorted(ok_items, key=lambda it: 0 if it.post == "服务台" else 1)
+        else:
+            ordered_ok = ok_items
+
+        if self.take_only_one_in_multi and len(ordered_ok) > 1:
+            chosen_item = ordered_ok[0]
+            for extra_it in ordered_ok[1:]:
+                extra_it.should_take = False
+                if (
+                    self.prefer_service_desk_in_multi
+                    and chosen_item.post == "服务台"
+                    and extra_it.post != "服务台"
+                ):
+                    extra_it.reason = "已优先接取【服务台】班次（多班消息每次仅接1个班）"
+                else:
                     extra_it.reason = "多班消息仅接1个班（防连抢被当脚本，其余自动跳过）"
 
-        res.accepted_items = [it for it in res.items if it.should_take]
+        res.accepted_items = [it for it in ordered_ok if it.should_take]
         res.rejected_items = [it for it in res.items if not it.should_take]
 
         # 8. 生成最终判定与精准回复文本
@@ -445,24 +470,50 @@ class ShiftMessageParser:
         req_candidates: List[str],
         now: datetime.datetime,
         out_list: List[ShiftItemEvaluation],
+        post_is_explicit: bool = True,
+        seg_specific_names: Optional[List[str]] = None,
     ) -> None:
         """在排班表中定位匹配的槽位并判定可接性；若遇连班部分可接且开启拆分，自动拆成子班次！"""
         # 依次尝试候选姓名定位（比如先查括号里的“原王五班”，再查发信人“赵六”，最后不限人名按时间+岗位查）
         combos: List[List[ShiftSlot]] = []
         matched_requester = ev.detected_requester
 
-        for name in req_candidates:
-            combos = self.schedule_mgr.find_matching_slots_for_request(
-                weekday=ev.weekday,
-                start_min=ev.start_min,
-                end_min=ev.end_min,
-                raw_time_token=ev.parsed_time_str,
-                post=ev.post if ev.post else None,
-                requester_name=name,
-            )
-            if combos:
-                matched_requester = name
-                break
+        # 若本片段未明写岗位，但明确写了原班主姓名（如“周四14-1530（原李四班）”），优先按该姓名反查真实岗位，避免被前文全局岗位误盖
+        if not post_is_explicit and seg_specific_names:
+            for name in seg_specific_names:
+                name_combos = self.schedule_mgr.find_matching_slots_for_request(
+                    weekday=ev.weekday,
+                    start_min=ev.start_min,
+                    end_min=ev.end_min,
+                    raw_time_token=ev.parsed_time_str,
+                    post=None,
+                    requester_name=name,
+                )
+                if name_combos:
+                    matched_requester = name
+                    if len({c[0].post for c in name_combos}) == 1:
+                        combos = name_combos
+                        ev.post = ""
+                        break
+                    elif ev.post:
+                        narrowed = [c for c in name_combos if c[0].post == ev.post]
+                        if narrowed:
+                            combos = narrowed
+                            break
+
+        if not combos:
+            for name in req_candidates:
+                combos = self.schedule_mgr.find_matching_slots_for_request(
+                    weekday=ev.weekday,
+                    start_min=ev.start_min,
+                    end_min=ev.end_min,
+                    raw_time_token=ev.parsed_time_str,
+                    post=ev.post if ev.post else None,
+                    requester_name=name,
+                )
+                if combos:
+                    matched_requester = name
+                    break
 
         if not combos:
             combos = self.schedule_mgr.find_matching_slots_for_request(
@@ -473,6 +524,20 @@ class ShiftMessageParser:
                 post=ev.post if ev.post else None,
                 requester_name=None,
             )
+
+        # 若继承的全局岗位无此时间段（例如前段写“二楼书库”，后段写“8-9”而 08:00-09:00 仅服务台有），撤掉继承岗位按全局唯一时段反查
+        if not combos and not post_is_explicit and ev.post:
+            any_combos = self.schedule_mgr.find_matching_slots_for_request(
+                weekday=ev.weekday,
+                start_min=ev.start_min,
+                end_min=ev.end_min,
+                raw_time_token=ev.parsed_time_str,
+                post=None,
+                requester_name=None,
+            )
+            if any_combos:
+                combos = any_combos
+                ev.post = ""
 
         if not combos:
             ev.should_take = False
@@ -604,12 +669,23 @@ class ShiftMessageParser:
         for it in res.accepted_items:
             t_casual = self._format_casual_12h_time(it)
             wd_label = f"下{it.weekday}" if it.is_next_week else it.weekday
+            has_same_time_other_post = any(
+                other is not it
+                and (other.weekday, other.is_next_week, other.start_min, other.end_min)
+                == (it.weekday, it.is_next_week, it.start_min, it.end_min)
+                and other.post
+                and other.post != it.post
+                for other in res.items
+            )
             if all_same_day:
-                parts.append(t_casual if self.partial_reply_with_time else wd_label)
+                token = t_casual if self.partial_reply_with_time else wd_label
             elif self.partial_reply_with_time:
-                parts.append(f"{wd_label}{t_casual}")
+                token = f"{wd_label}{t_casual}"
             else:
-                parts.append(wd_label)
+                token = wd_label
+            if has_same_time_other_post and it.post:
+                token = f"{token}{it.post}"
+            parts.append(token)
 
         parts = list(dict.fromkeys(parts))
         return f"{word} {'、'.join(parts)}"
