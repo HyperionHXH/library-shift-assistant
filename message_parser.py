@@ -766,8 +766,21 @@ class ShiftMessageParser:
                 pass
         return f"{this_week_date}(下周)" if this_week_date else "下周"
 
+    def _normalize_ocr_glitches(self, msg: str) -> str:
+        """兼容粘贴/仿真及 OCR 识别结果中常见的字形误识（如数字间“一”、2刁30、一3:30、求昔）"""
+        s = re.sub(r"(?<=\d)\s*[一—–−]\s*(?=\d)", "-", msg)
+        s = re.sub(r"(?<=\d)\s*刁\s*(?=[:：]?\s*30(?!\d))", "-3", s)
+        s = re.sub(r"(?<!\d)刁\s*([:：]?\s*30)(?!\d)", r"2-3\1", s)
+        s = re.sub(
+            r"(?<![\d周点时])(?<!星期)(?<!礼拜)[一\-—–−]\s*3\s*([:：]?)\s*30(?!\d)(?!\s*[-~～—–−至到一])",
+            r"2-3\g<1>30",
+            s,
+        )
+        return s.replace("求昔", "求替")
+
     def _repair_wrapped_tokens(self, msg: str) -> str:
         """合并微信自动折行 / OCR 跨行造成的断词（如 '周\\n四'、'2-\\n330'、'四楼\\n书库'）"""
+        msg = self._normalize_ocr_glitches(msg)
         s = re.sub(r"周\s*\n\s*(?=[一二三四五六日天末1-7])", "周", msg)
         s = re.sub(r"(星期|礼拜)\s*\n\s*(?=[一二三四五六日天])", r"\1", s)
         s = re.sub(r"([上下早中晚今明后大])\s*\n\s*(?=[午上早晚天])", r"\1", s)
@@ -1319,7 +1332,7 @@ class ShiftMessageParser:
 
         tokens = self._parse_single_time_token(msg)
         results: List[Tuple[int, int, str]] = []
-        conn_re = re.compile(r"^\s*[-~～—–−至到]+\s*$")
+        conn_re = re.compile(r"^\s*[-~～—–−至到一]+\s*$")
         space_re = re.compile(r"^\s+$")
 
         i = 0

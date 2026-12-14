@@ -422,14 +422,29 @@ class WinRTOcrHelper:
         return out
 
 
+def _normalize_ocr_time_glitches(s: str) -> str:
+    """修复 WinRT OCR 在不同字号下对时间连字符与 2-330/2-3:30 的常见误识别"""
+    # 大字号下数字间的短横线常被识别成汉字“一/—/–/−”，统一还原为 '-'
+    s = re.sub(r"(?<=\d)\s*[一—–−]\s*(?=\d)", "-", s)
+    # 常见“2-330 / 2-3:30”被吞成“刁”或“一3：30”的场景还原
+    s = re.sub(r"(?<=\d)\s*刁\s*(?=[:：]?\s*30(?!\d))", "-3", s)
+    s = re.sub(r"(?<!\d)刁\s*([:：]?\s*30)(?!\d)", r"2-3\1", s)
+    s = re.sub(
+        r"(?<![\d周点时])(?<!星期)(?<!礼拜)[一\-—–−]\s*3\s*([:：]?)\s*30(?!\d)(?!\s*[-~～—–−至到一])",
+        r"2-3\g<1>30",
+        s,
+    )
+    # 小字号下“求替”偶现误识别为“求昔”
+    return s.replace("求昔", "求替")
+
+
 def clean_ocr_text(s: str) -> str:
     """清理 WinRT OCR 对中英文数字混排产生的多余空格及连字符误识别"""
     s = re.sub(r"(?<=[\u4e00-\u9fff:：\-~～，,、;；（\(）\)@])\s+(?=[\u4e00-\u9fff0-9:：\-~～，,、;；（\(）\)])", "", s)
     s = re.sub(r"(?<=\d)\s+(?=[:：\.\-~～\u4e00-\u9fff])", "", s)
     s = re.sub(r"(?<!\d)(\d)\s+(\d)(?=[:：\-\u4e00-\u9fff]|$)", r"\1\2", s)
     s = re.sub(r"(?<=\d)\s*[·•．]\s*(?=\d)", "-", s)
-    s = re.sub(r"(?<=[:：\d]00)\s*[一—]\s*(?=\d)", "-", s)
-    s = re.sub(r"(?<=[:：\d]30)\s*[一—]\s*(?=\d)", "-", s)
+    s = _normalize_ocr_time_glitches(s)
     return s.strip()
 
 
@@ -1152,10 +1167,20 @@ class WeChatMonitor:
         recent_bubbles = bubbles[-6:] if len(bubbles) > 6 else bubbles
         for y0, y1, x0, x1, is_self in recent_bubbles:
             msg_crop = chat_img.crop((x0, y0, x1, y1))
-            # 采样气泡中心点底色做边缘留白填充，提高 OCR 首尾字符准确率
-            pad_col = msg_crop.getpixel((min(msg_crop.width - 1, 6), min(msg_crop.height - 1, 6)))
+            # 从气泡顶部中间采样纯内底色做边缘留白填充，避免圆角/尖角处采到外侧白底干扰左端字符（如首字“2”）
+            pad_col = msg_crop.getpixel((msg_crop.width // 2, min(msg_crop.height - 1, 5)))
             lines = self._ocr.recognize_text_lines(msg_crop, scale=3.0, pad_color=pad_col)
             content = _join_bubble_ocr_lines(lines, msg_crop.width)
+            if (
+                content
+                and re.search(r"(?:求替|替班|代班|顶班|书库|服务台|图书室)", content)
+                and not re.search(r"\d\s*[-~～—–−至到]\s*\d|[点时]", content)
+            ):
+                alt_scale = 2.0 if msg_crop.height >= 44 else 4.0
+                alt_lines = self._ocr.recognize_text_lines(msg_crop, scale=alt_scale, pad_color=pad_col)
+                alt_content = _join_bubble_ocr_lines(alt_lines, msg_crop.width)
+                if alt_content and re.search(r"\d\s*[-~～—–−至到]\s*\d|[点时]", alt_content):
+                    content = alt_content
             if not content:
                 continue
 
